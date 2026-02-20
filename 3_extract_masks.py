@@ -1,0 +1,45 @@
+import argparse, os, torch
+from torch import cat, tensor, arange
+from beam_property_extract import beams_boundaries_radians, get_beams_masks, get_beams_combined_mask, sample_ppdf_on_arc_2d_local
+from convex_hull_helper import convex_hull_2d, sort_points_for_hull_batch_2d
+from geometry_2d_io import load_scanner_layout_geometries, load_scanner_layouts
+from geometry_2d_utils import fov_tensor_dict, pixels_coordinates, pixels_to_detector_unit_rads
+from ppdf_io import load_ppdfs_data_from_hdf5
+from beam_property_io import initialize_beam_masks_hdf5, append_to_hdf5_dataset
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--layout_idx", type=int, required=True)
+    parser.add_argument("--work_dir", type=str, required=True)
+    parser.add_argument("--tensor_file", type=str, required=True)
+    args = parser.parse_args()
+
+    # Load Geometry
+    layouts, _ = load_scanner_layouts(os.path.dirname(args.tensor_file), os.path.basename(args.tensor_file))
+    fov_dict = fov_tensor_dict((280, 280), (0.25, 0.25), (0.0, 0.0))
+    
+    # Init Output
+    out_name = f"beams_masks_configuration_{args.layout_idx:03d}.hdf5"
+    out_file, dset = initialize_beam_masks_hdf5(int(fov_dict["n pixels"].prod()), out_name, args.work_dir)
+
+    # Load PPDFs
+    plates_verts, det_verts = load_scanner_layout_geometries(args.layout_idx, layouts)
+    ppdfs_name = f"scanner_layouts_step0x0_layout_{args.layout_idx:03d}_3x3_subvoxels.hdf5"
+    ppdfs = load_ppdfs_data_from_hdf5(args.work_dir, ppdfs_name, fov_dict)
+
+    # Process
+    det_centers = det_verts.mean(dim=1)
+    fov_corners = tensor([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * fov_dict["size in mm"] * 0.5
+    hull_points = cat((fov_corners.unsqueeze(0).expand(det_verts.shape[0], -1, -1), det_centers.unsqueeze(1)), dim=1)
+    hull_points = sort_points_for_hull_batch_2d(hull_points)
+
+    for i in range(det_verts.shape[0]):
+        ppdf_2d = ppdfs[i].view(280, 280)
+        hull = convex_hull_2d(hull_points[i])
+        sampled, rads, _ = sample_ppdf_on_arc_2d_local(ppdf_2d, det_centers[i], hull, fov_dict)
+        bounds = beams_boundaries_radians(sampled, rads, threshold=0.01)
+        fov_rads = pixels_to_detector_unit_rads(pixels_coordinates(fov_dict), det_centers[i])
+        masks = get_beams_masks(fov_rads, bounds)
+        append_to_hdf5_dataset(dset, get_beams_combined_mask(masks))
+    
+    out_file.close()
